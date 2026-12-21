@@ -1,5 +1,5 @@
 import { testHealth } from './index.js';
-import { RULE_BY_ID } from './rules.js';
+import { RULES, RULE_BY_ID } from './rules.js';
 
 const useColor = process.stdout.isTTY && !process.env.NO_COLOR;
 const c = (code) => (s) => (useColor ? `\x1b[${code}m${s}\x1b[0m` : String(s));
@@ -89,4 +89,48 @@ export function toJSON(result) {
 function clip(s, n) {
   s = s.replace(/\s+/g, ' ');
   return s.length > n ? s.slice(0, n - 1) + '…' : s;
+}
+
+const SARIF_LEVEL = { error: 'error', warn: 'warning', info: 'note' };
+
+/**
+ * SARIF 2.1.0: GitHub code scanning, GitLab and most IDEs read it.
+ * `extra` adds results that are not rule findings (the mutation check's survivors).
+ */
+export function toSarif(result, { version = '0.0.0', extraRules = [], extra = [] } = {}) {
+  const results = [];
+  for (const f of result?.files || []) {
+    const uri = f.file.replace(/\\/g, '/');
+    for (const ff of f.fileFindings) results.push(sarifResult(ff, uri, ff.line));
+    for (const t of f.tests) for (const x of t.findings) {
+      if (x.rule === 'mocked-subject' || (x.rule === 'focused-test' && x.message.startsWith('Will not run'))) continue;
+      results.push(sarifResult(x, uri, x.line, t.name));
+    }
+  }
+  results.push(...extra);
+  const rules = [...RULES, ...extraRules].map((r) => ({
+    id: r.id,
+    name: r.title.replace(/[^A-Za-z0-9]+(.)?/g, (_, ch) => (ch ? ch.toUpperCase() : '')),
+    shortDescription: { text: r.title },
+    fullDescription: { text: r.why },
+    helpUri: 'https://github.com/jeffev/hollowtest#rules',
+    defaultConfiguration: { level: SARIF_LEVEL[r.severity] || 'warning' },
+  }));
+  return JSON.stringify({
+    $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
+    version: '2.1.0',
+    runs: [{
+      tool: { driver: { name: 'hollowtest', version, informationUri: 'https://github.com/jeffev/hollowtest', rules } },
+      results,
+    }],
+  }, null, 2);
+}
+
+export function sarifResult(x, uri, line, testName) {
+  return {
+    ruleId: x.rule,
+    level: SARIF_LEVEL[x.severity] || 'warning',
+    message: { text: (testName ? `"${testName}": ` : '') + x.message },
+    locations: [{ physicalLocation: { artifactLocation: { uri }, region: { startLine: Math.max(1, line || 1) } } }],
+  };
 }

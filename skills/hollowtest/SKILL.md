@@ -47,9 +47,11 @@ For important logic, verify that the tests catch real breakage:
 
 ```bash
 npx hollowtest --mutate <the source file you tested>
+# or, in a git repo, only the lines you changed:
+npx hollowtest --mutate --changed
 ```
 
-Each **survivor** is a change to the code (`>` became `>=`, `&&` became `||`, a condition forced to `true`) that no test noticed. Add an assertion that fails for it, then run again.
+Each **survivor** is a change to the code (`>` became `>=`, `&&` became `||`, a condition forced to `true`) that no test noticed. Add an assertion that fails for it, then run again. An **unreached** mutant is in code no test runs: write a test that calls it first.
 
 ## When a test fails
 

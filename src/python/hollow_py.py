@@ -18,6 +18,10 @@ UNITTEST_WEAK = {"assertIsNotNone", "assertTrue", "assertIsInstance"}
 UNITTEST_EQ = {"assertEqual", "assertEquals", "assertIs", "assertListEqual", "assertDictEqual", "assertTupleEqual", "assertSetEqual", "assertSequenceEqual", "assertMultiLineEqual", "assertCountEqual", "assertAlmostEqual"}
 RAISES = {"raises", "warns", "deprecated_call", "assertRaises", "assertRaisesRegex", "assertWarns", "assertWarnsRegex", "assertLogs", "assertNoLogs"}
 SKIP_DECOS = {"skip", "skipTest"}
+# Mock attributes that look like assertions but are created on the fly by Mock: calling them checks nothing.
+SILENT_MOCK = {"called_once_with", "called_with", "called_once", "has_calls", "any_call", "not_called", "awaited_once_with", "awaited_with", "awaited_once", "has_awaits", "any_await", "not_awaited"}
+EXPECTED_NAME = re.compile(r"^(expected|expect|want|wanted|exp|correct|answer)(_|$)", re.I)
+RAISE_BLOCKS = {"raises", "assertRaises", "assertRaisesRegex"}
 COMMENTED = re.compile(r"^\s*#\s*(assert\b|self\.assert|pytest\.raises|mock_\w+\.assert_|\w+\.assert_called)")
 
 
@@ -295,6 +299,84 @@ def iterates_constant(it):
     return len(name) > 1 and name.isupper()
 
 
+def silent_mock_checks(fn):
+    """`m.called_once_with(x)` (no assert_) and `m.assert_called_once_with` (never called): checks that check nothing."""
+    out = []
+    wrapped = set()
+    parents = parents_map(fn)
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in SILENT_MOCK:
+            target = chain(node.func.value) or "mock"
+            out.append(finding("mock-no-assert", "error", node.lineno, "`%s.%s(...)` is not an assertion: Mock creates that attribute on the fly, so the call checks nothing. Use `%s.assert_%s(...)`." % (target, node.func.attr, target, node.func.attr)))
+            p = parents.get(node)
+            if isinstance(p, ast.Assert):
+                wrapped.add(p)
+        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Attribute) and node.value.attr.startswith("assert_"):
+            target = chain(node.value.value) or "mock"
+            out.append(finding("mock-no-assert", "error", node.lineno, "`%s.%s` is referenced but never called: add `()`." % (target, node.value.attr)))
+    return out, wrapped
+
+
+def expects_assertion_error(item):
+    call = item.context_expr
+    args = call.args if isinstance(call, ast.Call) else []
+    if not args:
+        return True  # no exception type given: be conservative
+    types = args[0].elts if isinstance(args[0], ast.Tuple) else [args[0]]
+    return any(chain(t).split(".")[-1] in ("AssertionError", "Exception", "BaseException") for t in types)
+
+
+def unreachable_in_raises(fn, asserts):
+    """Checks after the first statement of a `with pytest.raises(...)` block that cannot raise themselves."""
+    out = []
+    for node in ast.walk(fn):
+        if not isinstance(node, (ast.With, ast.AsyncWith)) or len(node.body) < 2:
+            continue
+        items = [i for i in node.items if isinstance(i.context_expr, ast.Call) and chain(i.context_expr.func).split(".")[-1] in RAISE_BLOCKS]
+        if not items or any(expects_assertion_error(i) for i in items):
+            continue
+        for stmt in node.body[1:]:
+            for a in asserts:
+                check = a["node"]
+                if a["kind"] == "fail" or not (check is stmt or (isinstance(stmt, ast.Expr) and check is stmt.value)):
+                    continue
+                # Its own expression may be what raises: a call, `self.x` (AttributeError), `d[k]` (KeyError).
+                risky = (ast.Call, ast.Attribute, ast.Subscript)
+                parts = [check.test] if isinstance(check, ast.Assert) else list(check.args) + [k.value for k in check.keywords]
+                if any(isinstance(n, risky) for p in parts for n in ast.walk(p)):
+                    continue
+                out.append(finding("unreachable-assertion", "warn", stmt.lineno, "This check never runs: execution only gets here if the code above did not raise, and then `%s` fails the test anyway. Move it after the `with` block." % chain(items[0].context_expr.func)))
+                break
+    return out
+
+
+def misused_message(fn):
+    """`assert x, 5` / `self.assertTrue(x, expected)`: the second value is only the failure message."""
+    out = []
+
+    def suspicious(m):
+        if isinstance(m, ast.Constant):
+            return not isinstance(m.value, (str, bytes))
+        if isinstance(m, ast.Name):
+            return bool(EXPECTED_NAME.match(m.id))
+        return False
+
+    def text(n):
+        try:
+            return ast.unparse(n)
+        except Exception:
+            return "y"
+
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Assert) and node.msg is not None and suspicious(node.msg):
+            m = text(node.msg)
+            out.append(finding("misused-assertion", "warn", node.lineno, "`assert x, %s` only checks that x is truthy: what comes after the comma is the failure message. Did you mean `assert x == %s`?" % (m, m)))
+        elif isinstance(node, ast.Call) and chain(node.func).split(".")[-1] in ("assertTrue", "assertFalse") and len(node.args) >= 2 and suspicious(node.args[1]):
+            name = chain(node.func).split(".")[-1]
+            out.append(finding("misused-assertion", "warn", node.lineno, "`%s(a, b)` only checks that a is %s: b is the failure message. Did you mean `assertEqual(a, b)`?" % (name, "truthy" if name == "assertTrue" else "falsy")))
+    return out
+
+
 def finding(rule, severity, line, message):
     return {"rule": rule, "severity": severity, "line": line, "message": message}
 
@@ -304,6 +386,8 @@ def check_test(fn, ctx, source_lines, mode):
     body = [s for s in fn.body if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))]
     empty = not body or all(isinstance(s, ast.Pass) or (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and s.value.value is Ellipsis) for s in body)
     asserts, parents = collect(fn, ctx)
+    mock_findings, wrapped = silent_mock_checks(fn)
+    asserts = [a for a in asserts if a["node"] not in wrapped]
     real = [a for a in asserts if a["kind"] != "fail"]
     name = fn.name
     smoke = bool(SMOKE_NAME.search(name)) or bool(SMOKE_DOC.search(ast.get_docstring(fn) or ""))
@@ -372,6 +456,15 @@ def check_test(fn, ctx, source_lines, mode):
         findings.append(finding("weak-assertions", "warn", strong_like[0]["node"].lineno, "Only weak checks (truthiness, `is not None`, `len(x) > 0`, bare `assert_called()`): almost any result passes. Assert on the actual value."))
     if real and all(a["kind"] == "snapshot" for a in real):
         findings.append(finding("snapshot-only", "info", real[0]["node"].lineno, "The only assertion is a snapshot; it gets regenerated instead of read when it fails."))
+
+    if mock_findings:
+        # It reads like a check to its author: name the real problem instead of "no assertions".
+        findings = [f for f in findings if f["rule"] != "no-assertions"]
+        if real:
+            mock_findings = [dict(f, severity="warn") for f in mock_findings]
+        findings += mock_findings
+    findings += unreachable_in_raises(fn, asserts)
+    findings += misused_message(fn)
 
     if mode == "skip":
         findings = [f for f in findings if f["rule"] not in ("empty-test", "no-assertions")]

@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import os from 'node:os';
+import { spawn, spawnSync } from 'node:child_process';
 import { parseSource, walk } from './ast.js';
 import { fileURLToPath } from 'node:url';
 import { discoverTestFiles, resolveImport, findPython } from './index.js';
+import { toSarif, sarifResult } from './report.js';
 
 const JOURNAL = '.hollowtest-restore.json';
 // Swapped in for the mutated expression of a survivor: if the tests still pass, nothing runs that code.
@@ -87,14 +89,43 @@ function detectRunner(cwd) {
   }
 }
 
-function runTests(cmdTemplate, files, timeoutMs, cwd) {
+// NODE_TEST_CONTEXT leaks in when hollowtest itself runs under `node --test` and makes a nested run report success.
+const { NODE_TEST_CONTEXT: _ignored, ...baseEnv } = process.env;
+const TEST_ENV = { ...baseEnv, CI: '1', FORCE_COLOR: '0', PYTHONDONTWRITEBYTECODE: '1' };
+
+function testCommand(cmdTemplate, files, cwd) {
   const quoted = files.map((f) => JSON.stringify(path.relative(cwd, f).replace(/\\/g, '/'))).join(' ');
-  const cmd = cmdTemplate.includes('{files}') ? cmdTemplate.replace('{files}', quoted) : cmdTemplate;
+  return cmdTemplate.includes('{files}') ? cmdTemplate.replace('{files}', quoted) : cmdTemplate;
+}
+
+function runTests(cmdTemplate, files, timeoutMs, cwd) {
   const t0 = Date.now();
-  // NODE_TEST_CONTEXT leaks in when hollowtest itself runs under `node --test` and makes a nested run report success.
-  const { NODE_TEST_CONTEXT, ...env } = process.env;
-  const r = spawnSync(cmd, { cwd, shell: true, timeout: timeoutMs, encoding: 'utf8', env: { ...env, CI: '1', FORCE_COLOR: '0', PYTHONDONTWRITEBYTECODE: '1' } });
+  const r = spawnSync(testCommand(cmdTemplate, files, cwd), { cwd, shell: true, timeout: timeoutMs, encoding: 'utf8', env: TEST_ENV, windowsHide: true });
   return { ok: r.status === 0, timedOut: r.error?.code === 'ETIMEDOUT' || r.signal === 'SIGTERM', ms: Date.now() - t0, output: (r.stdout || '') + (r.stderr || '') };
+}
+
+const live = new Set();
+function killTree(child) {
+  if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
+  else { try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch {} } }
+}
+
+/** Same as runTests, without blocking: several sandboxes run their tests at once. */
+function runTestsAsync(cmdTemplate, files, timeoutMs, cwd) {
+  return new Promise((resolve) => {
+    const t0 = Date.now();
+    let output = '';
+    let timedOut = false;
+    const child = spawn(testCommand(cmdTemplate, files, cwd), { cwd, shell: true, env: TEST_ENV, windowsHide: true, detached: process.platform !== 'win32' });
+    live.add(child);
+    const keep = (d) => { output = (output + d).slice(-20_000); };
+    child.stdout.on('data', keep);
+    child.stderr.on('data', keep);
+    const timer = setTimeout(() => { timedOut = true; killTree(child); }, timeoutMs);
+    const done = (code) => { clearTimeout(timer); live.delete(child); resolve({ ok: code === 0 && !timedOut, timedOut, ms: Date.now() - t0, output }); };
+    child.on('close', done);
+    child.on('error', () => done(1));
+  });
 }
 
 function restoreFromJournal(cwd) {
@@ -139,16 +170,116 @@ function mapJsTests(tests, testSet, testsBySource) {
 }
 
 /**
- * Mutation check: for each mutant, rewrite the source file, run only the tests that import it,
- * and restore the file. A mutant that survives is a behavior change no test notices. Each survivor
- * then gets a probe (its expression replaced by one that throws): if the tests still pass, no test
- * runs that code at all, and the survivor is reported as unreached instead.
+ * Lines changed in the working tree, or since the merge base with `base`, as Map(absolute file -> Set of
+ * line numbers in the current file). New untracked files map to null: every line counts.
+ */
+export function changedLines(base, cwd = process.cwd()) {
+  const git = (args) => {
+    const r = spawnSync('git', ['-c', 'core.quotepath=off', ...args], { cwd, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+    if (r.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${(r.stderr || '').trim()}`);
+    return r.stdout;
+  };
+  const top = git(['rev-parse', '--show-toplevel']).trim();
+  const from = base ? git(['merge-base', base, 'HEAD']).trim() : 'HEAD';
+  const out = new Map();
+  let file = null;
+  for (const line of git(['diff', '-U0', '--no-color', '--no-ext-diff', from]).split('\n')) {
+    if (line.startsWith('+++ ')) {
+      const name = line.slice(4).replace(/^"(.*)"$/, '$1');
+      file = name === '/dev/null' ? null : path.resolve(top, name.replace(/^b\//, ''));
+      if (file && !out.has(file)) out.set(file, new Set());
+      continue;
+    }
+    const m = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (m && file) {
+      const start = Number(m[1]);
+      const count = m[2] === undefined ? 1 : Number(m[2]);
+      for (let i = start; i < start + count; i++) out.get(file).add(i);
+    }
+  }
+  for (const name of git(['ls-files', '--others', '--exclude-standard']).split('\n').map((s) => s.trim()).filter(Boolean)) out.set(path.resolve(top, name), null);
+  return out;
+}
+
+// ---------------------------------------------------------------- sandboxes
+
+const SANDBOX_SKIP = new Set(['node_modules', '.git', '.hg', '.svn', '.venv', 'venv', '.tox', '.nox', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', 'coverage', '.nyc_output', '.next', '.nuxt', '.turbo', '.cache', '.parcel-cache']);
+const SANDBOX_MAX_FILES = 20_000;
+const SANDBOX_MAX_BYTES = 300 * 1024 * 1024;
+
+export function defaultJobs() {
+  const cpus = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
+  return Math.max(1, Math.min(4, cpus - 1));
+}
+
+/** Files to copy into a sandbox, or null if the project is too big to copy cheaply. */
+function sandboxPlan(root) {
+  const files = [];
+  const links = [];
+  let bytes = 0;
+  const visit = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (e.name === 'node_modules') { links.push(p); continue; }
+        if (SANDBOX_SKIP.has(e.name) || fs.existsSync(path.join(p, 'pyvenv.cfg'))) continue;
+        if (visit(p) === false) return false;
+      } else if (e.isFile()) {
+        if (e.name === JOURNAL) continue;
+        bytes += fs.statSync(p).size;
+        files.push(p);
+        if (files.length > SANDBOX_MAX_FILES || bytes > SANDBOX_MAX_BYTES) return false;
+      }
+    }
+  };
+  return visit(root) === false ? null : { files, links };
+}
+
+function createSandbox(root, plan) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hollowtest-'));
+  const linked = [];
+  for (const f of plan.files) {
+    const to = path.join(dir, path.relative(root, f));
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.copyFileSync(f, to);
+  }
+  for (const l of plan.links) {
+    const to = path.join(dir, path.relative(root, l));
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.symlinkSync(l, to, process.platform === 'win32' ? 'junction' : 'dir');
+    linked.push(to);
+  }
+  return { dir, linked };
+}
+
+/** Unlink the node_modules links first, so removing the copy can never reach the real node_modules. */
+function removeSandbox(sb) {
+  for (const l of sb.linked) {
+    try { fs.unlinkSync(l); } catch { try { fs.rmdirSync(l); } catch {} }
+  }
+  if (sb.linked.some((l) => fs.existsSync(l))) return; // a link survived: leave the temp dir rather than risk it
+  try { fs.rmSync(sb.dir, { recursive: true, force: true, maxRetries: 3 }); } catch {}
+}
+
+const CANARY = { js: "throw new Error('hollowtest canary');\n", py: "raise RuntimeError('hollowtest canary')\n" };
+
+/**
+ * Mutation check: for each mutant, change the source, run only the tests that import it, and put the
+ * source back. A mutant that survives is a behavior change no test notices. Each survivor then gets a
+ * probe (its expression replaced by one that throws): if the tests still pass, no test runs that code
+ * at all, and the survivor is reported as unreached instead.
+ *
+ * With jobs > 1 the mutants run in parallel, each worker in its own copy of the project, so the real
+ * files are never touched. If a copy does not behave like the project (a test that fails there, or a
+ * source change the tests do not see), it falls back to mutating in place, one mutant at a time.
  */
 export async function runMutation(inputs, opts = {}) {
   const cwd = process.cwd();
   const restored = restoreFromJournal(cwd);
   if (restored) console.error(yellow(`Restored ${restored} file(s) from an interrupted previous run.`));
-  const log = (...a) => { if (!opts.json) console.log(...a); };
+  const format = opts.format || (opts.json ? 'json' : 'text');
+  const quiet = format === 'json' || format === 'sarif';
+  const log = (...a) => { if (!quiet) console.log(...a); };
 
   const tests = discoverTestFiles(['.'], { include: opts.include });
   const testSet = new Set(tests);
@@ -166,8 +297,15 @@ export async function runMutation(inputs, opts = {}) {
   }
 
   const wanted = inputs.map((p) => path.resolve(p));
-  const sources = [...testsBySource.keys()].filter((s) => wanted.some((w) => s === w || s.startsWith(w + path.sep)) && !/(\.|_|-)(test|spec)\./.test(s));
+  let sources = [...testsBySource.keys()].filter((s) => wanted.some((w) => s === w || s.startsWith(w + path.sep)) && !/(\.|_|-)(test|spec)\./.test(s));
+  if (opts.lines) sources = sources.filter((s) => opts.lines.has(s));
   if (!sources.length) {
+    if (opts.lines) {
+      log(green('No changed source lines that a test imports, so there is nothing to mutate.'));
+      if (format === 'json') console.log(JSON.stringify({ score: null, mutants: 0, killed: 0, survived: 0, unreached: 0, results: [] }, null, 2));
+      if (format === 'sarif') console.log(toSarif(null, { version: opts.version, extraRules: MUTATION_RULES }));
+      return 0;
+    }
     const pyHint = pyTests.length && !py ? '\nPython 3.8+ was not found (set HOLLOWTEST_PYTHON to point at it).' : '';
     console.log(yellow('No source files imported by tests under: ' + inputs.join(', ')) + dim('\nPass a source path that your tests import, e.g. `npx hollowtest --mutate src/cart.ts` or `--mutate app/cart.py`.' + pyHint));
     return 2;
@@ -179,7 +317,27 @@ export async function runMutation(inputs, opts = {}) {
   for (const l of langs) cmds[l] = opts.testCmd || (l === 'py' ? detectPyRunner(cwd, py) : detectRunner(cwd));
   const relatedTests = (l) => [...new Set(sources.filter((s) => langOf(s) === l).flatMap((s) => [...testsBySource.get(s)]))];
   const runnerText = langs.map((l) => cmds[l]).join(' | ');
-  log(`${bold('hollowtest --mutate')}  ${dim(`${sources.length} source file(s), ${langs.reduce((n, l) => n + relatedTests(l).length, 0)} test file(s), runner: ${runnerText}`)}`);
+
+  const all = [];
+  for (const s of sources.filter((f) => !isPy(f))) all.push(...findMutants(fs.readFileSync(s, 'utf8'), s));
+  const pySources = sources.filter(isPy);
+  if (pySources.length) {
+    const { mutants } = callPython(py, { cmd: 'mutants', files: pySources });
+    for (const [file, list] of Object.entries(mutants)) all.push(...list.map((m) => ({ ...m, file: path.resolve(file) })));
+  }
+  const candidates = opts.lines ? all.filter((m) => { const set = opts.lines.get(m.file); return set === null || set.has(m.line); }) : all;
+  // Shuffle deterministically, then take a spread across files.
+  const random = rng(opts.seed ?? 'hollowtest');
+  for (let i = candidates.length - 1; i > 0; i--) { const j = Math.floor(random() * (i + 1)); [candidates[i], candidates[j]] = [candidates[j], candidates[i]]; }
+  const picked = candidates.slice(0, opts.maxMutants || 30);
+  const scope = opts.lines ? 'changed lines in ' : '';
+  log(`${bold('hollowtest --mutate')}  ${dim(`${scope}${sources.length} source file(s), ${langs.reduce((n, l) => n + relatedTests(l).length, 0)} test file(s), runner: ${runnerText}`)}`);
+  if (!picked.length) {
+    log(green('No mutants on the changed lines (only comments, imports, logging or ignored lines changed).'));
+    if (format === 'json') console.log(JSON.stringify({ score: null, mutants: 0, killed: 0, survived: 0, unreached: 0, runner: runnerText, results: [] }, null, 2));
+    if (format === 'sarif') console.log(toSarif(null, { version: opts.version, extraRules: MUTATION_RULES }));
+    return 0;
+  }
 
   const timeouts = {};
   for (const l of langs) {
@@ -188,52 +346,34 @@ export async function runMutation(inputs, opts = {}) {
       console.error(red('The tests fail before any mutation, so the check cannot run. Output:\n') + baseline.output.slice(-3000));
       return 2;
     }
-    // A runner that finds no tests exits 0 on some versions, and every mutant would "survive".
-    if (/\bRan 0 tests\b|\bno tests ran\b|\bcollected 0 items\b|\b0 passing\b/i.test(baseline.output)) {
-      console.error(red(`The test runner found no tests (${cmds[l]}). Pass --test-cmd with a command that runs them. Output:\n`) + baseline.output.slice(-1500));
+    // "0 passing" / "no tests ran": a runner that finds nothing passes every mutant.
+    if (/\b(Ran 0 tests|no tests ran|collected 0 items|0 passing)\b/i.test(baseline.output)) {
+      console.error(red(`The test runner ran no tests (${cmds[l]}), so every mutant would survive. Pass --test-cmd.`));
       return 2;
     }
     timeouts[l] = Math.max(10_000, baseline.ms * 3);
   }
 
-  const random = rng(opts.seed ?? 'hollowtest');
-  const all = [];
-  for (const s of sources.filter((f) => !isPy(f))) all.push(...findMutants(fs.readFileSync(s, 'utf8'), s));
-  const pySources = sources.filter(isPy);
-  if (pySources.length) {
-    const { mutants } = callPython(py, { cmd: 'mutants', files: pySources });
-    for (const [file, list] of Object.entries(mutants)) all.push(...list.map((m) => ({ ...m, file: path.resolve(file) })));
-  }
-  // Shuffle deterministically, then take a spread across files.
-  for (let i = all.length - 1; i > 0; i--) { const j = Math.floor(random() * (i + 1)); [all[i], all[j]] = [all[j], all[i]]; }
-  const picked = all.slice(0, opts.maxMutants || 30);
-
   const originals = new Map(sources.map((s) => [s, fs.readFileSync(s, 'utf8')]));
-  fs.writeFileSync(path.join(cwd, JOURNAL), JSON.stringify(Object.fromEntries(originals)));
-  const restoreAll = () => { for (const [f, content] of originals) fs.writeFileSync(f, content); try { fs.unlinkSync(path.join(cwd, JOURNAL)); } catch {} };
-  const onSignal = () => { restoreAll(); process.exit(130); };
-  process.on('SIGINT', onSignal);
-  process.on('SIGTERM', onSignal);
+  const jobsWanted = Math.max(1, Number(opts.jobs ?? defaultJobs()) || 1);
+  const workers = await setUpWorkers({ cwd, jobs: Math.min(jobsWanted, picked.length), sources, originals, langOf, cmds, relatedTests, testsBySource, timeouts, log });
 
-  const trySplice = (file, start, end, text) => {
-    const src = originals.get(file);
-    fs.writeFileSync(file, src.slice(0, start) + text + src.slice(end));
-    const l = langOf(file);
-    const r = runTests(cmds[l], [...testsBySource.get(file)], timeouts[l], cwd);
-    fs.writeFileSync(file, src);
-    return r;
-  };
-
-  const results = [];
+  const results = new Array(picked.length);
   let probes = 0;
   try {
-    for (const [i, m] of picked.entries()) {
-      const r = trySplice(m.file, m.start, m.end, m.replacement);
-      const status = r.timedOut ? 'timeout' : r.ok ? 'survived' : 'killed';
-      results.push({ ...m, status });
-      if (!opts.json) process.stdout.write(status === 'survived' ? red('S') : status === 'timeout' ? yellow('T') : green('.'));
-      if (!opts.json && (i + 1) % 50 === 0) process.stdout.write('\n');
-    }
+    let next = 0;
+    let shown = 0;
+    await Promise.all(workers.list.map(async (w) => {
+      while (next < picked.length) {
+        const i = next++;
+        const m = picked[i];
+        const r = await w.trySplice(m.file, m.start, m.end, m.replacement);
+        const status = r.timedOut ? 'timeout' : r.ok ? 'survived' : 'killed';
+        results[i] = { ...m, status };
+        if (!quiet) process.stdout.write(status === 'survived' ? red('S') : status === 'timeout' ? yellow('T') : green('.'));
+        if (!quiet && ++shown % 50 === 0) process.stdout.write('\n');
+      }
+    }));
     if (opts.probe !== false) {
       // One probe per distinct expression: several survivors often share one.
       const byProbe = new Map();
@@ -243,17 +383,20 @@ export async function runMutation(inputs, opts = {}) {
         if (!byProbe.has(key)) byProbe.set(key, []);
         byProbe.get(key).push(r);
       }
-      for (const group of byProbe.values()) {
-        const { file, probeStart, probeEnd } = group[0];
-        const r = trySplice(file, probeStart, probeEnd, PROBE[langOf(file)]);
-        probes++;
-        if (r.ok) for (const m of group) m.status = 'unreached';
-      }
+      const groups = [...byProbe.values()];
+      let g = 0;
+      await Promise.all(workers.list.map(async (w) => {
+        while (g < groups.length) {
+          const group = groups[g++];
+          const { file, probeStart, probeEnd } = group[0];
+          const r = await w.trySplice(file, probeStart, probeEnd, PROBE[langOf(file)]);
+          probes++;
+          if (r.ok) for (const m of group) m.status = 'unreached';
+        }
+      }));
     }
   } finally {
-    restoreAll();
-    process.off('SIGINT', onSignal);
-    process.off('SIGTERM', onSignal);
+    workers.close();
   }
 
   const originalsByRel = new Map();
@@ -265,21 +408,33 @@ export async function runMutation(inputs, opts = {}) {
   const killed = results.filter((r) => r.status === 'killed' || r.status === 'timeout').length;
   const unreached = results.filter((r) => r.status === 'unreached').length;
   const score = results.length ? Math.round((100 * killed) / results.length) : null;
-  if (opts.json) {
-    console.log(JSON.stringify({ score, mutants: results.length, killed, survived: results.length - killed, unreached, runner: runnerText, results: results.map(({ start, end, probeStart, probeEnd, ...r }) => r) }, null, 2));
-    return 0;
-  }
-  console.log('\n');
+  const belowMin = opts.minScore !== undefined && score !== null && score < Number(opts.minScore);
+  const exitCode = belowMin ? 1 : 0;
   const order = (a, b) => a.file.localeCompare(b.file) || a.line - b.line;
-  const show = (list, tag) => {
-    for (const s of list) {
-      const lineText = originalsByRel.get(s.file).split(/\r?\n/)[s.line - 1].trim();
-      console.log(`  ${tag}  ${dim(`${s.file}:${s.line}`)}  ${bold(s.label)}`);
-      console.log(`             ${dim(lineText.slice(0, 110))}`);
-    }
-  };
   const survivors = results.filter((r) => r.status === 'survived').sort(order);
   const notRun = results.filter((r) => r.status === 'unreached').sort(order);
+  const lineText = (s) => originalsByRel.get(s.file).split(/\r?\n/)[s.line - 1].trim();
+
+  if (format === 'json') {
+    console.log(JSON.stringify({ score, mutants: results.length, killed, survived: results.length - killed, unreached, runner: runnerText, jobs: workers.list.length, results: results.map(({ start, end, probeStart, probeEnd, ...r }) => r) }, null, 2));
+    return exitCode;
+  }
+  if (format === 'sarif') {
+    const extra = [...survivors, ...notRun].map((s) => sarifResult({ rule: s.status === 'survived' ? 'mutant-survived' : 'mutant-unreached', severity: s.status === 'survived' ? 'warn' : 'info', message: mutantMessage(s) }, s.file, s.line));
+    console.log(toSarif(null, { version: opts.version, extraRules: MUTATION_RULES, extra }));
+    return exitCode;
+  }
+  if (format === 'github') {
+    for (const s of survivors) console.log(`::warning file=${s.file},line=${s.line},title=hollowtest: mutant survived::${ghEsc(mutantMessage(s))}`);
+    for (const s of notRun) console.log(`::notice file=${s.file},line=${s.line},title=hollowtest: no test runs this::${ghEsc(mutantMessage(s))}`);
+  }
+  console.log('\n');
+  const show = (list, tag) => {
+    for (const s of list) {
+      console.log(`  ${tag}  ${dim(`${s.file}:${s.line}`)}  ${bold(s.label)}`);
+      console.log(`             ${dim(lineText(s).slice(0, 110))}`);
+    }
+  };
   show(survivors, red('survived '));
   show(notRun, yellow('unreached'));
   const slipped = results.length - killed;
@@ -288,6 +443,95 @@ export async function runMutation(inputs, opts = {}) {
   console.log(`\n${bold('Mutation score')}  ${colorFor(bold(`${score}%`))}  ${dim(`${killed} of ${results.length} breaking changes caught by a test, ${slipped} slipped through${split}`)}`);
   if (survivors.length) console.log(dim('survived: the tests run this code but no assertion notices the change. Add an assertion that would fail for it.'));
   if (notRun.length) console.log(dim('unreached: no test runs this code at all (or an error there is swallowed). Cover it first; assertions come after.'));
-  console.log(dim(`Sampled ${results.length} of ${all.length} possible mutants (seed ${opts.seed ?? 'hollowtest'})${probes ? `, plus ${probes} reachability probe(s)` : ''}. Use --max-mutants for more.`));
-  return 0;
+  const sampled = opts.lines ? `Mutated ${results.length} of ${candidates.length} possible mutants on changed lines` : `Sampled ${results.length} of ${all.length} possible mutants`;
+  const par = workers.list.length > 1 ? `, ${workers.list.length} in parallel` : '';
+  console.log(dim(`${sampled} (seed ${opts.seed ?? 'hollowtest'})${probes ? `, plus ${probes} reachability probe(s)` : ''}${par}.${candidates.length > results.length ? ' Use --max-mutants for more.' : ''}`));
+  if (belowMin) console.error(`\nhollowtest: mutation score ${score} is below --min-score ${opts.minScore}`);
+  return exitCode;
+}
+
+export const MUTATION_RULES = [
+  { id: 'mutant-survived', severity: 'warn', title: 'Mutant survived', why: 'The tests run this code, but none of them fails when it is broken on purpose.' },
+  { id: 'mutant-unreached', severity: 'info', title: 'Code no test runs', why: 'Breaking this code made no test fail, and a probe showed no test executes it at all.' },
+];
+
+function mutantMessage(s) {
+  return s.status === 'survived'
+    ? `\`${s.original}\` → \`${s.replacement || '(removed)'}\` (${s.label}) and every related test still passes. Add an assertion that fails for this change.`
+    : `No test runs this code: changing \`${s.original}\` (${s.label}) went unnoticed and a probe here did not run either.`;
+}
+
+const ghEsc = (s) => s.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+
+/**
+ * Workers that apply one splice, run the related tests and undo it. Parallel workers each own a copy of
+ * the project; a single worker (or the fallback) edits the real files, with a journal for crash recovery.
+ */
+async function setUpWorkers({ cwd, jobs, sources, originals, langOf, cmds, relatedTests, testsBySource, timeouts, log }) {
+  const inPlace = () => {
+    fs.writeFileSync(path.join(cwd, JOURNAL), JSON.stringify(Object.fromEntries(originals)));
+    const restoreAll = () => { for (const [f, content] of originals) fs.writeFileSync(f, content); try { fs.unlinkSync(path.join(cwd, JOURNAL)); } catch {} };
+    const onSignal = () => { restoreAll(); process.exit(130); };
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
+    const worker = {
+      async trySplice(file, start, end, text) {
+        const src = originals.get(file);
+        fs.writeFileSync(file, src.slice(0, start) + text + src.slice(end));
+        const l = langOf(file);
+        const r = runTests(cmds[l], [...testsBySource.get(file)], timeouts[l], cwd);
+        fs.writeFileSync(file, src);
+        return r;
+      },
+    };
+    return { list: [worker], close() { restoreAll(); process.off('SIGINT', onSignal); process.off('SIGTERM', onSignal); } };
+  };
+
+  if (jobs < 2 || sources.some((s) => path.relative(cwd, s).startsWith('..'))) return inPlace();
+  const plan = sandboxPlan(cwd);
+  if (!plan) { log(dim('Project too large to copy for parallel runs; mutating in place, one at a time.')); return inPlace(); }
+
+  const boxes = [];
+  const cleanup = () => { for (const k of live) killTree(k); for (const b of boxes) removeSandbox(b); };
+  const onSignal = () => { cleanup(); process.exit(130); };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+  const close = () => { cleanup(); process.off('SIGINT', onSignal); process.off('SIGTERM', onSignal); };
+  try {
+    boxes.push(createSandbox(cwd, plan));
+    // The copy must pass the tests, and must fail them when a source file is broken at the top.
+    const box = boxes[0].dir;
+    const inBox = (f) => path.join(box, path.relative(cwd, f));
+    for (const l of Object.keys(cmds)) {
+      const base = await runTestsAsync(cmds[l], relatedTests(l).map(inBox), Math.max(60_000, timeouts[l] * 2), box);
+      const src = sources.find((s) => langOf(s) === l);
+      fs.writeFileSync(inBox(src), CANARY[l] + originals.get(src));
+      const canary = await runTestsAsync(cmds[l], [...testsBySource.get(src)].map(inBox), Math.max(60_000, timeouts[l] * 2), box);
+      fs.writeFileSync(inBox(src), originals.get(src));
+      if (!base.ok || canary.ok) {
+        log(dim(`A copy of the project did not run like the original (${!base.ok ? 'tests fail there' : 'the tests do not load the copied sources'}); mutating in place, one at a time.`));
+        close();
+        return inPlace();
+      }
+    }
+    while (boxes.length < jobs) boxes.push(createSandbox(cwd, plan));
+  } catch (err) {
+    log(dim(`Could not set up parallel copies (${err.message}); mutating in place, one at a time.`));
+    close();
+    return inPlace();
+  }
+  // Tests run slower when several suites share the machine.
+  const slack = 1 + 0.5 * (boxes.length - 1);
+  const list = boxes.map((b) => ({
+    async trySplice(file, start, end, text) {
+      const src = originals.get(file);
+      const target = path.join(b.dir, path.relative(cwd, file));
+      fs.writeFileSync(target, src.slice(0, start) + text + src.slice(end));
+      const l = langOf(file);
+      const r = await runTestsAsync(cmds[l], [...testsBySource.get(file)].map((t) => path.join(b.dir, path.relative(cwd, t))), timeouts[l] * slack, b.dir);
+      fs.writeFileSync(target, src);
+      return r;
+    },
+  }));
+  return { list, close };
 }

@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
 import { analyzeProject, analyzeFile, testHealth } from '../src/index.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -135,4 +136,20 @@ test('if/else asserting on both paths: fine on a test parameter, flagged on a ru
     "it('closes', () => {\n  const btn = document.querySelector('x');\n  if (btn) { btn.click(); expect(onClose).toHaveBeenCalledTimes(1); } else { expect(screen.getByText('A')).toBeInTheDocument(); }\n});";
   const r = analyzeFile(code, 'branch.test.js');
   assert.deepEqual(r.tests.map((t) => t.findings.map((f) => f.rule)), [[], ['conditional-assertion']]);
+});
+
+test('--format sarif is valid SARIF 2.1.0 with one result per finding', () => {
+  const r = spawnSync(process.execPath, [path.join(here, '..', 'bin', 'hollowtest.js'), 'sample', '--format', 'sarif'], { cwd: here, encoding: 'utf8' });
+  const sarif = JSON.parse(r.stdout);
+  assert.equal(sarif.version, '2.1.0');
+  const run = sarif.runs[0];
+  assert.equal(run.tool.driver.name, 'hollowtest');
+  const ids = new Set(run.tool.driver.rules.map((x) => x.id));
+  for (const x of run.results) {
+    assert.ok(ids.has(x.ruleId), `unknown rule ${x.ruleId}`);
+    assert.ok(['error', 'warning', 'note'].includes(x.level));
+    assert.ok(!x.locations[0].physicalLocation.artifactLocation.uri.includes('\\'));
+    assert.ok(x.locations[0].physicalLocation.region.startLine >= 1);
+  }
+  assert.ok(run.results.some((x) => x.level === 'error'));
 });

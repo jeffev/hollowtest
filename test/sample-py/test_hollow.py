@@ -73,6 +73,37 @@ def test_xfail():
     assert total([1]) == 2
 
 
+
+def test_mock_typo():
+    spy = MagicMock()
+    total([1], spy)
+    spy.called_once_with(1)
+
+
+def test_mock_typo_inside_assert():
+    spy = MagicMock()
+    total([1], spy)
+    assert spy.called_once_with(1)
+
+
+def test_mock_assert_never_called():
+    spy = MagicMock()
+    total([1], spy)
+    spy.assert_called_once_with
+
+
+def test_check_after_raise():
+    spy = MagicMock()
+    with pytest.raises(ValueError):
+        parse(None)
+        spy.assert_not_called()
+    assert total([1]) == 1
+
+
+def test_assert_comma_value():
+    assert total([1, 2]), 3
+
+
 class TestCart:
     def test_len_greater_than_zero(self):
         assert len(parse("a,b")) > 0

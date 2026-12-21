@@ -51,7 +51,17 @@ Zero config. Works with **Jest, Vitest, Mocha + Chai, node:test, ava, tap, Playw
 | `skipped-test` | warn | `it.skip(...)`, the classic way to "fix" a failing test |
 | `snapshot-only` | info | the only check is a snapshot that gets regenerated with `-u` |
 
-Python gets the same rules, plus two of its own: `assert (cond, "msg")`, which is always true because a non-empty tuple is truthy, and `except Exception:` around assertions, which also catches `AssertionError`. `@pytest.mark.skip` and non-strict `xfail` count as skipped; Hypothesis `@given` property tests and `benchmark` tests are understood.
+Python gets the same rules, plus some of its own:
+
+| Rule | Severity | Example |
+|---|---|---|
+| `tautology` | error | `assert (cond, "msg")`: a non-empty tuple is always true |
+| `swallowed-error` | error | `except Exception:` around assertions also catches `AssertionError` |
+| `mock-no-assert` | error | `spy.called_once_with(1)` (no `assert_`): Mock invents the attribute and checks nothing; `spy.assert_called_once_with` without `()` |
+| `unreachable-assertion` | warn | a check after the raising line inside `with pytest.raises(...)`: it never runs |
+| `misused-assertion` | warn | `assert f(), 42` or `assertTrue(x, expected)`: the second value is only the failure message |
+
+ `@pytest.mark.skip` and non-strict `xfail` count as skipped; Hypothesis `@given` property tests and `benchmark` tests are understood.
 
 `npx hollowtest --rules` prints the list with explanations.
 
@@ -116,6 +126,16 @@ It detects Vitest, Jest, Mocha, ava and node:test from `package.json`, or takes 
 
 It samples 30 mutants by default (`--max-mutants 100` for more, `--seed` to vary the sample). It is a quick probe, not a replacement for [Stryker](https://stryker-mutator.io/) on a whole codebase.
 
+Mutants run in parallel (up to 4, one fewer than your CPU cores), each worker in its own temporary copy of the project, so your files are never touched; `node_modules` is linked, not copied. Before using the copies it checks that they pass the tests and that the tests really load the copied sources (an editable `pip install -e` would not); if not, it falls back to mutating in place, one at a time. `--jobs 1` forces that.
+
+### Only the code a pull request changes
+
+```bash
+npx hollowtest --mutate --changed --base origin/main
+```
+
+With `--changed`, it mutates only the source lines changed in the working tree (and, with `--base`, since the branch left `origin/main`), up to 100 mutants. The question becomes: do this PR's tests catch a bug in this PR's code? That is small and fast enough to run on every pull request. Add `--min-score 80` to fail the job below a mutation score; on GitHub Actions each surviving mutant becomes an annotation on its line of the diff.
+
 ## Stop agents from writing hollow tests
 
 **Claude Code plugin** (skill + hook):
@@ -152,6 +172,8 @@ npx hollowtest --min-score 90        # fail below a score
 npx hollowtest --fail-on error       # fail on any hollow test
 npx hollowtest --changed --base origin/main   # only test files touched in this branch
 npx hollowtest --json > report.json  # machine-readable
+npx hollowtest --format sarif > hollowtest.sarif   # GitHub code scanning, GitLab, IDEs
+npx hollowtest --mutate --changed --base origin/main --min-score 80   # mutation check on the PR's own lines
 ```
 
 On GitHub Actions it emits annotations, so findings appear inline on the pull request:
@@ -167,9 +189,39 @@ Or use the action, which runs the same check with annotations:
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: jeffev/hollowtest@v0.3.0
+- uses: jeffev/hollowtest@v0.4.0
   with:
     fail-on: error        # or min-score: 90
+```
+
+To keep the findings in the repository's **Security → Code scanning** tab, upload SARIF:
+
+```yaml
+permissions:
+  security-events: write
+steps:
+  - uses: actions/checkout@v4
+  - uses: actions/setup-node@v4
+    with: { node-version: 22 }
+  - run: npx hollowtest --format sarif > hollowtest.sarif
+  - uses: github/codeql-action/upload-sarif@v3
+    with: { sarif_file: hollowtest.sarif, category: hollowtest }
+```
+
+And to mutation-test each pull request's own changes (the base branch must be fetched):
+
+```yaml
+on: pull_request
+jobs:
+  mutate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci
+      - run: npx hollowtest --mutate --changed --base origin/${{ github.base_ref }} --min-score 80
 ```
 
 ### pre-commit
@@ -179,7 +231,7 @@ For [pre-commit](https://pre-commit.com/) (handy in Python projects; it sets up 
 ```yaml
 repos:
   - repo: https://github.com/jeffev/hollowtest
-    rev: v0.3.0
+    rev: v0.4.0
     hooks:
       - id: hollowtest
 ```
@@ -230,11 +282,11 @@ And in Python:
 | Project | Tests | Score | Hollow | Weak |
 |---|---:|---:|---:|---:|
 | [fastapi](https://github.com/fastapi/fastapi/tree/45cb225) | 2,745 | 99 | 14 | 10 |
-| [flask](https://github.com/pallets/flask/tree/49943b5) | 372 | 99 | 2 | 1 |
+| [flask](https://github.com/pallets/flask/tree/49943b5) | 372 | 99 | 2 | 2 |
 | [httpx](https://github.com/encode/httpx/tree/b5addb6) | 539 | 99 | 4 | 5 |
 | [click](https://github.com/pallets/click/tree/2247b35) | 606 | 98 | 3 | 17 |
 | [rich](https://github.com/Textualize/rich/tree/9d8f9a3) | 694 | 97 | 18 | 10 |
-| [pydantic](https://github.com/pydantic/pydantic/tree/132df97) | 4,306 | 97 | 68 | 96 |
+| [pydantic](https://github.com/pydantic/pydantic/tree/132df97) | 4,306 | 97 | 68 | 97 |
 | [requests](https://github.com/psf/requests/tree/3c7baaa) | 347 | 95 | 10 | 16 |
 | [attrs](https://github.com/python-attrs/attrs/tree/c8bb9bf) | 667 | 93 | 26 | 35 |
 
@@ -246,6 +298,8 @@ A few of the findings:
 - swr, [`use-swr-local-mutation.test.tsx:320`](https://github.com/vercel/swr/blob/8148ef0/test/use-swr-local-mutation.test.tsx#L320): `expect(...).resolves.toBe('data')` without `await`. The test ends before the assertion runs.
 - nest, [`client-kafka.spec.ts:946`](https://github.com/nestjs/nest/blob/8d9dd9d/packages/microservices/test/client/client-kafka.spec.ts#L946): `.catch(err => expect(err)...)` on a promise the test never awaits.
 
+- flask, [`test_templating.py:366`](https://github.com/pallets/flask/blob/49943b5/tests/test_templating.py#L366): `assert app.jinja_env.globals["get_stuff"](), 42`. The `42` is only the failure message, so the line checks that the call returns something truthy, not that it returns 42.
+- pydantic, [`test_networks.py:988`](https://github.com/pydantic/pydantic/blob/132df97/tests/test_networks.py#L988): `m.assert_called_once()` sits inside `with pytest.raises(ImportError)`, after the line that raises, so it never runs.
 - requests, [`test_requests.py:2538`](https://github.com/psf/requests/blob/3c7baaa/tests/test_requests.py#L2538): the timeout message is asserted inside `except Timeout`. If the request stopped timing out, the test would pass.
 
 Most of nest's "weak" tests are the `it('should be defined', () => expect(service).toBeDefined())` stubs generated by its CLI. Reproduce any row with `npx hollowtest` at the linked commit.

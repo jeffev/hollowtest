@@ -188,6 +188,9 @@ export const RULES = [
   { id: 'focused-test', severity: 'error', title: '.only left in', why: '`.only` silently disables every other test in the file.' },
   { id: 'skipped-test', severity: 'warn', title: 'Skipped test', why: 'A skipped test checks nothing; skipping is the quickest way to silence a failing test.' },
   { id: 'todo-test', severity: 'info', title: 'Todo placeholder', why: 'A placeholder, not a test. Not counted in the score.' },
+  { id: 'mock-no-assert', severity: 'error', lang: 'python', title: 'Mock "assertion" that checks nothing', why: '`m.called_once_with(x)` (no `assert_`) and `m.assert_called_once_with` without `()` look like checks, but Mock just creates the attribute and nothing is verified.' },
+  { id: 'unreachable-assertion', severity: 'warn', lang: 'python', title: 'Check after the raising line', why: 'Inside `with pytest.raises(...)`, anything after the line that raises never runs.' },
+  { id: 'misused-assertion', severity: 'warn', lang: 'python', title: 'Expected value passed as the message', why: '`assert x, 3` and `assertTrue(x, expected)` only check that x is truthy: the second value is the failure message.' },
 ];
 
 export const RULE_BY_ID = Object.fromEntries(RULES.map((r) => [r.id, r]));

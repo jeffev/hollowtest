@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { analyzeProject, changedTestFiles } from '../src/index.js';
-import { formatText, formatGithub, toJSON } from '../src/report.js';
+import { formatText, formatGithub, toJSON, toSarif } from '../src/report.js';
 import { RULES } from '../src/rules.js';
 
 const pkg = JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'package.json'), 'utf8'));
@@ -15,7 +15,9 @@ Usage
   npx hollowtest [paths...] [options]
 
 Options
-  --format <text|json|github>  Output format (default: text; github when GITHUB_ACTIONS is set)
+  --format <text|json|github|sarif>
+                               Output format (default: text; github when GITHUB_ACTIONS is set).
+                               sarif feeds GitHub code scanning, GitLab and IDEs
   --json                       Shorthand for --format json
   --min-score <n>              Exit 1 if the integrity score is below n (0-100)
   --fail-on <error|warn>       Exit 1 if any finding at this severity or worse exists
@@ -24,12 +26,15 @@ Options
                                Python tuple asserts), then report what is left
   --dry-run                    With --fix: show what would change without writing
   --badge                      Print a README badge (Markdown) with the score and grade
-  --changed                    Only test files changed in the working tree (git)
-  --base <ref>                 With --changed: also files changed since <ref>, e.g. origin/main
+  --changed                    Only test files changed in the working tree (git). With --mutate:
+                               only mutate the source lines changed (a PR's own code)
+  --base <ref>                 With --changed: also changes since <ref>, e.g. origin/main
   --verbose                    Also show info-level findings
   --mutate                     Mutation check: break the code and see if any test notices
   --test-cmd <cmd>             Command for --mutate ({files} = related test files)
-  --max-mutants <n>            Mutants per run for --mutate (default: 30)
+  --max-mutants <n>            Mutants per run for --mutate (default: 30; 100 with --changed)
+  --jobs <n>                   With --mutate: mutants run in parallel in copies of the project
+                               (default: CPU cores - 1, at most 4; 1 = in place, one at a time)
   --no-probe                   With --mutate: skip the probes that tell unreached code from unchecked code
   --install-skill              Add the hollowtest skill to .claude/skills (Claude Code) and print the
                                AGENTS.md snippet for Codex, Cursor and others
@@ -41,6 +46,9 @@ Examples
   npx hollowtest                     scan the current project
   npx hollowtest src --min-score 90  fail CI below 90
   npx hollowtest --mutate src/cart   do the tests catch a broken cart?
+  npx hollowtest --mutate --changed --base origin/main
+                                     do this PR's tests catch breaking this PR's code?
+  npx hollowtest --format sarif > hollowtest.sarif
 `;
 
 let args;
@@ -57,6 +65,7 @@ try {
       mutate: { type: 'boolean' },
       'test-cmd': { type: 'string' },
       'max-mutants': { type: 'string' },
+      jobs: { type: 'string' },
       seed: { type: 'string' },
       'no-probe': { type: 'boolean' },
       changed: { type: 'boolean' },
@@ -97,6 +106,26 @@ if (o['install-skill']) {
 }
 
 let inputs = args.positionals.length ? args.positionals : ['.'];
+const formatOpt = o.json ? 'json' : o.format || (process.env.GITHUB_ACTIONS ? 'github' : 'text');
+if (!['text', 'json', 'github', 'sarif'].includes(formatOpt)) { console.error(`hollowtest: unknown --format ${formatOpt} (text, json, github or sarif)`); process.exit(2); }
+
+if (o.mutate) {
+  const { runMutation, changedLines } = await import('../src/mutate.js');
+  let lines;
+  if (o.changed || o.base) {
+    try { lines = changedLines(o.base); } catch (err) {
+      console.error(`hollowtest: --changed needs a git repository (${err.message})`);
+      process.exit(2);
+    }
+  }
+  for (const p of inputs) if (!fs.existsSync(p)) { console.error(`hollowtest: path not found: ${p}`); process.exit(2); }
+  const code = await runMutation(inputs, {
+    testCmd: o['test-cmd'], maxMutants: Number(o['max-mutants'] || (lines ? 100 : 30)), seed: o.seed, format: formatOpt, include: o.include,
+    probe: !o['no-probe'], lines, jobs: o.jobs, minScore: o['min-score'], version: pkg.version,
+  });
+  process.exit(code);
+}
+
 if (o.changed || o.base) {
   try {
     inputs = changedTestFiles(o.base);
@@ -110,11 +139,6 @@ for (const p of inputs) {
   if (!fs.existsSync(p)) { console.error(`hollowtest: path not found: ${p}`); process.exit(2); }
 }
 
-if (o.mutate) {
-  const { runMutation } = await import('../src/mutate.js');
-  const code = await runMutation(inputs, { testCmd: o['test-cmd'], maxMutants: Number(o['max-mutants'] || 30), seed: o.seed, json: o.json || o.format === 'json', include: o.include, probe: !o['no-probe'] });
-  process.exit(code);
-}
 
 let result = analyzeProject(inputs, { include: o.include });
 if (o.fix) {
@@ -133,15 +157,16 @@ if (o.badge) {
   console.log(`[![test integrity: ${label}](https://img.shields.io/badge/test_integrity-${encodeURIComponent(label).replace(/-/g, '--')}-${color})](https://github.com/jeffev/hollowtest)`);
   process.exit(0);
 }
-const format = o.json ? 'json' : o.format || (process.env.GITHUB_ACTIONS ? 'github' : 'text');
+const format = formatOpt;
 if (format === 'json') console.log(toJSON(result));
+else if (format === 'sarif') console.log(toSarif(result, { version: pkg.version }));
 else if (format === 'github') { console.log(formatGithub(result)); console.log(formatText(result, { verbose: o.verbose })); }
 else console.log(formatText(result, { verbose: o.verbose }));
 
 let exit = 0;
 const s = result.summary;
 if (o['min-score'] !== undefined && s.score !== null && s.score < Number(o['min-score'])) {
-  if (format !== 'json') console.error(`\nhollowtest: score ${s.score} is below --min-score ${o['min-score']}`);
+  if (format === 'text' || format === 'github') console.error(`\nhollowtest: score ${s.score} is below --min-score ${o['min-score']}`);
   exit = 1;
 }
 if (o['fail-on']) {

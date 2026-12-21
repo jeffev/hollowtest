@@ -93,3 +93,21 @@ class CartTests(unittest.TestCase):
 
     def test_parse(self):
         self.assertEqual(parse("a"), ["a"])
+
+
+def test_raises_then_checks_after_block():
+    with pytest.raises(ValueError):
+        parse(None)
+    assert total([1]) == 1
+
+
+def test_raises_with_assert_that_raises():
+    with pytest.raises(ValueError):
+        x = 1
+        assert parse(None) == x
+
+
+def test_assert_with_message():
+    expected_total = 3
+    msg = "bad total"
+    assert total([1, 2]) == expected_total, msg

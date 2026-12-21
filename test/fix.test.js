@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -6,8 +6,12 @@ import path from 'node:path';
 import { analyzeProject, findPython } from '../src/index.js';
 import { collectFixes, applyFixes } from '../src/fix.js';
 
+const made = [];
+after(() => { for (const d of made) fs.rmSync(d, { recursive: true, force: true }); });
+
 function sandbox(files) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hollowtest-fix-'));
+  made.push(dir);
   for (const [name, code] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), code);
   return dir;
 }

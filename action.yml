@@ -13,6 +13,9 @@ inputs:
   fail-on:
     description: Fail on findings at this severity (error or warn)
     default: error
+  args:
+    description: Extra command-line flags, e.g. "--changed --base origin/main"
+    default: ''
 runs:
   using: composite
   steps:
@@ -21,4 +24,4 @@ runs:
         args=""
         [ -n "${{ inputs.min-score }}" ] && args="$args --min-score ${{ inputs.min-score }}"
         [ -n "${{ inputs.fail-on }}" ] && args="$args --fail-on ${{ inputs.fail-on }}"
-        node "${{ github.action_path }}/bin/hollowtest.js" ${{ inputs.paths }} $args
+        node "${{ github.action_path }}/bin/hollowtest.js" ${{ inputs.paths }} $args ${{ inputs.args }}

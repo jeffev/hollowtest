@@ -29,6 +29,11 @@ test('python: every hollow pattern is flagged with the expected rule', { skip },
     test_skipped: ['skipped-test'],
     test_xfail: ['skipped-test'],
     test_len_greater_than_zero: ['weak-assertions'],
+    test_mock_typo: ['mock-no-assert'],
+    test_mock_typo_inside_assert: ['mock-no-assert'],
+    test_mock_assert_never_called: ['mock-no-assert'],
+    test_check_after_raise: ['unreachable-assertion'],
+    test_assert_comma_value: ['misused-assertion'],
   });
 });
 
