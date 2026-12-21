@@ -46,6 +46,11 @@
     "@babel/parser": "^7.29.12"
   },
   "homepage": "https://jeffev.github.io/hollowtest/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jeffev/hollowtest.git"
+  },
+  "bugs": "https://github.com/jeffev/hollowtest/issues",
   "devDependencies": {
     "esbuild": "^0.25.10"
   }
