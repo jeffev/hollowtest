@@ -298,7 +298,10 @@ export async function runMutation(inputs, opts = {}) {
 
   const wanted = inputs.map((p) => path.resolve(p));
   let sources = [...testsBySource.keys()].filter((s) => wanted.some((w) => s === w || s.startsWith(w + path.sep)) && !/(\.|_|-)(test|spec)\./.test(s));
-  if (opts.lines) sources = sources.filter((s) => opts.lines.has(s));
+  // git and the file walk can spell one path differently (C:\Users\RUNNER~1 vs C:/Users/runneradmin).
+  const real = (f) => { try { return fs.realpathSync.native(f); } catch { return path.resolve(f); } };
+  const changed = opts.lines ? new Map([...opts.lines].map(([f, set]) => [real(f), set])) : null;
+  if (changed) sources = sources.filter((s) => changed.has(real(s)));
   if (!sources.length) {
     if (opts.lines) {
       log(green('No changed source lines that a test imports, so there is nothing to mutate.'));
@@ -325,7 +328,7 @@ export async function runMutation(inputs, opts = {}) {
     const { mutants } = callPython(py, { cmd: 'mutants', files: pySources });
     for (const [file, list] of Object.entries(mutants)) all.push(...list.map((m) => ({ ...m, file: path.resolve(file) })));
   }
-  const candidates = opts.lines ? all.filter((m) => { const set = opts.lines.get(m.file); return set === null || set.has(m.line); }) : all;
+  const candidates = changed ? all.filter((m) => { const set = changed.get(real(m.file)); return set === null || set.has(m.line); }) : all;
   // Shuffle deterministically, then take a spread across files.
   const random = rng(opts.seed ?? 'hollowtest');
   for (let i = candidates.length - 1; i > 0; i--) { const j = Math.floor(random() * (i + 1)); [candidates[i], candidates[j]] = [candidates[j], candidates[i]]; }
